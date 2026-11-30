@@ -39,10 +39,12 @@ use crate::app::{AppState, PanelState};
 use crate::num;
 use crate::theme::Theme;
 use crate::ui::format::format_axis_time;
+use crate::ui::legend::{LegendLayout, LegendMetrics, layout_legend};
+use crate::ui::tabs::truncate_title;
 use ratatui::{
     buffer::Buffer,
     prelude::*,
-    widgets::{Axis, Chart, Dataset, GraphType, Paragraph, Wrap},
+    widgets::{Axis, Chart, Dataset, GraphType, Paragraph},
 };
 
 pub(crate) use annotations::cluster_badge;
@@ -253,10 +255,10 @@ pub(super) fn render_graph_panel(
         frame.render_widget(para, area);
         return None;
     }
-    let (chart_area, legend_area, show_legend) = layout_areas(area, view.has_legend());
-    let chart = chart_frame(app, &view, chart_area);
+    let areas = layout_areas(area, &view, &app.theme);
+    let chart = chart_frame(app, &view, areas.chart);
     debug_assert!(
-        !show_legend || view.has_legend(),
+        areas.legend.is_none() || view.has_legend(),
         "the panel shows a legend only when it has one"
     );
     let cursor_line = cursor_x.map_or_else(Vec::new, |cx| {
@@ -290,31 +292,103 @@ pub(super) fn render_graph_panel(
         view.y_bounds,
         chart.plot,
     );
-    if show_legend {
-        render_legend_or_detail(frame, legend_area, active_annotation, &view, &app.theme);
+    if let Some(legend) = &areas.legend {
+        render_legend_or_detail(frame, areas.legend_area, active_annotation, legend);
     }
     rendered_cluster
 }
 
-/// Splits the panel area into the chart area and the legend area.
-fn layout_areas(area: Rect, has_legend: bool) -> (Rect, Rect, bool) {
-    // Reserve two rows for the legend or the annotation details.
-    let legend_height = if has_legend && area.height > 5 { 2 } else { 0 };
-    let [chart, legend] =
+/// Measures legend text in terminal cells: a swatch of two cells and a gap of two cells.
+struct TerminalLegendMetrics;
+
+impl LegendMetrics for TerminalLegendMetrics {
+    fn swatch(&self) -> f64 {
+        2.0
+    }
+
+    fn gap(&self) -> f64 {
+        2.0
+    }
+
+    fn width(&self, label: &str) -> f64 {
+        num::usize_to_f64(Span::raw(label).width())
+    }
+
+    fn shorten(&self, label: &str, width: f64) -> String {
+        truncate_title(label, num::f64_to_u16(width))
+    }
+}
+
+/// Lays out the terminal legend of a graph in the panel area `area`. The legend
+/// takes the rows that it needs, up to a third of the panel. It takes at least
+/// the two rows of the annotation details. "+N more" counts the series that do
+/// not fit.
+fn terminal_legend(view: &GraphView<'_>, area: Rect) -> LegendLayout {
+    let max_rows = usize::from(area.height / 3).max(2);
+    let legend = layout_legend(
+        view.legend_labels(LegendMode::AllSeries),
+        f64::from(area.width),
+        max_rows,
+        &TerminalLegendMetrics,
+    );
+    debug_assert!(legend.rows <= max_rows, "the legend keeps to its rows");
+    debug_assert!(
+        legend
+            .entries
+            .iter()
+            .all(|entry| entry.index < view.colors.len()),
+        "each legend entry is a series with a color"
+    );
+    legend
+}
+
+/// The chart area and the legend area of one terminal graph, and its legend
+/// when the panel shows one.
+struct PanelAreas<'a> {
+    chart: Rect,
+    legend_area: Rect,
+    legend: Option<LegendView<'a>>,
+}
+
+/// Splits the panel area into the chart area and the legend area. The legend
+/// area has the rows of the legend, and at least two rows for the annotation
+/// details.
+fn layout_areas<'a>(area: Rect, view: &'a GraphView<'a>, theme: &'a Theme) -> PanelAreas<'a> {
+    let legend = (view.has_legend() && area.height > 5).then(|| LegendView {
+        view,
+        layout: terminal_legend(view, area),
+        theme,
+    });
+    let legend_height = legend
+        .as_ref()
+        .map_or(0, |legend| num::usize_to_u16(legend.layout.rows.max(2)));
+    debug_assert!(
+        legend_height <= area.height,
+        "the legend is not taller than the panel"
+    );
+    let [chart, legend_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(legend_height)]).areas(area);
     debug_assert!(
-        chart.width == area.width && legend.width == area.width,
+        chart.width == area.width && legend_area.width == area.width,
         "the chart and the legend have the width of the panel"
     );
     debug_assert!(
-        chart.height.saturating_add(legend.height) == area.height,
+        chart.height.saturating_add(legend_area.height) == area.height,
         "the chart and the legend fill the panel height"
     );
     debug_assert!(
-        legend.height == legend_height,
+        legend_area.height == legend_height,
         "the legend gets the rows that it reserves"
     );
-    (chart, legend, legend_height > 0)
+    debug_assert!(
+        legend.is_some() == (legend_height > 0),
+        "the panel has a legend area only for a legend"
+    );
+    PanelAreas {
+        chart,
+        legend_area,
+        legend,
+    }
 }
 
 /// Builds the axes, the value ticks and the plot bounds of the chart area `area`.
@@ -646,16 +720,22 @@ fn render_y_labels(frame: &mut Frame, chart: &ChartFrame<'_>) {
     );
 }
 
+/// The series legend of one terminal graph: its layout, its colors and its theme.
+struct LegendView<'a> {
+    view: &'a GraphView<'a>,
+    layout: LegendLayout,
+    theme: &'a Theme,
+}
+
 /// Renders the details of the active annotation cluster, or else the series legend.
 fn render_legend_or_detail(
     frame: &mut Frame,
     area: Rect,
     active_annotation: Option<&AnnotationCluster<'_>>,
-    view: &GraphView<'_>,
-    theme: &Theme,
+    legend: &LegendView<'_>,
 ) {
     debug_assert!(
-        view.colors.len() == view.panel.series.len(),
+        legend.view.colors.len() == legend.view.panel.series.len(),
         "each series has a color"
     );
     debug_assert!(
@@ -664,7 +744,7 @@ fn render_legend_or_detail(
     );
     if let Some(cluster) = active_annotation {
         let [heading, details] = format_cluster_detail_lines(cluster, usize::from(area.width));
-        let detail_style = Style::default().fg(theme.annotation);
+        let detail_style = Style::default().fg(legend.theme.annotation);
         let annotation_detail = Paragraph::new(vec![
             Line::styled(heading, detail_style),
             Line::styled(details, detail_style),
@@ -672,23 +752,55 @@ fn render_legend_or_detail(
         frame.render_widget(annotation_detail, area);
         return;
     }
-    let legend_items: Vec<Span<'_>> = view
-        .legend_labels(LegendMode::AllSeries)
-        .into_iter()
-        .zip(&view.colors)
-        .flat_map(|((_, label), color)| {
-            [
-                Span::styled("■ ".to_string(), Style::default().fg(*color)),
-                Span::styled(format!("{}  ", label), Style::default().fg(theme.text)),
-            ]
-        })
-        .collect();
+    let lines = legend_lines(&legend.layout, &legend.view.colors, legend.theme);
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// Returns the rows of a legend: the swatch and the label of each entry at its
+/// place, and a muted "+N more" after the last entry.
+fn legend_lines(legend: &LegendLayout, colors: &[Color], theme: &Theme) -> Vec<Line<'static>> {
     debug_assert!(
-        legend_items.len() == view.panel.series.len().saturating_mul(2),
-        "each series has a legend mark and a legend label"
+        legend.entries.iter().all(|entry| entry.row < legend.rows),
+        "each legend entry is in a legend row"
     );
-    let legend = Paragraph::new(Line::from(legend_items)).wrap(Wrap { trim: true });
-    frame.render_widget(legend, area);
+    debug_assert!(
+        legend.more.is_none() || legend.rows >= 1,
+        "a legend with more text has a row"
+    );
+    let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new(); legend.rows];
+    let mut place = |row: usize, x: f64, spans: [Span<'static>; 2]| {
+        let Some(line) = lines.get_mut(row) else {
+            return;
+        };
+        let used: usize = line.iter().map(Span::width).sum();
+        let indent = num::f64_to_usize(x).saturating_sub(used);
+        if indent > 0 {
+            line.push(Span::raw(" ".repeat(indent)));
+        }
+        line.extend(spans);
+    };
+    for entry in &legend.entries {
+        let color = colors.get(entry.index).copied().unwrap_or(theme.text);
+        place(
+            entry.row,
+            entry.x,
+            [
+                Span::styled("■ ", Style::default().fg(color)),
+                Span::styled(entry.label.clone(), Style::default().fg(theme.text)),
+            ],
+        );
+    }
+    if let Some((x, more)) = &legend.more {
+        place(
+            legend.rows.saturating_sub(1),
+            *x,
+            [
+                Span::raw(""),
+                Span::styled(more.clone(), Style::default().fg(theme.text_muted)),
+            ],
+        );
+    }
+    lines.into_iter().map(Line::from).collect()
 }
 
 #[cfg(test)]
