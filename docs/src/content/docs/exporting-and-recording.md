@@ -21,6 +21,12 @@ Supported formats:
 - `png`
 - `both`
 
+## Narrow Panels and Long Legends
+
+An export keeps the text of each panel inside the panel. Stat values become smaller to fit, and a label that is too long for its space ends in `…`. An axis label does not show when it touches the start or end time, or the top or bottom value. Its grid line stays.
+
+The legend of a graph takes the rows that it needs, up to a third of the panel. A muted `+N more` counts the series that do not fit, in the terminal and in exports. To see or export more series, select the panel and press `f` for fullscreen. Then press `e`. The export holds only that panel, and its legend gets a third of the screen. Press `f` or `Esc` to go back to the dashboard.
+
 ## Record Changed Frames
 
 1. Press `Ctrl+E` to start a recording.

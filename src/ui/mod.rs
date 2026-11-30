@@ -18,6 +18,7 @@ mod annotations;
 mod draw;
 mod format;
 mod layout;
+mod legend;
 mod panels;
 mod tabs;
 mod theme_picker;
@@ -30,6 +31,7 @@ pub(crate) use layout::test_support::visible_panel_rects;
 pub(crate) use layout::{
     DashboardRect, DashboardRectKind, hit_test, scroll_selected_into_view, visible_dashboard_rects,
 };
+pub(crate) use legend::{LegendLayout, LegendMetrics, layout_legend};
 pub(crate) use panels::{
     NoticeLevel, calculate_y_bounds, cluster_badge, data_notice, fit_panel_title, svg_time_ticks,
     svg_value_ticks,

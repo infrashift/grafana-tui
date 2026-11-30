@@ -23,6 +23,7 @@ use crate::num;
 #[cfg(test)]
 use crate::theme::Theme;
 use crate::ui;
+use crate::ui::LegendLayout;
 use anyhow::{Context, Result, anyhow};
 use clap::ValueEnum;
 use ratatui::layout::Rect;
@@ -1938,81 +1939,31 @@ fn render_sparkline(series: &SeriesView, rect: PlotRect, color: &str, out: &mut 
     ));
 }
 
-/// A graph legend laid out in rows.
-struct LegendLayout {
-    entries: Vec<LegendEntry>,
-    /// Where "+N more" starts on the last row, and the text, when some
-    /// entries did not fit.
-    more: Option<(f64, String)>,
-    rows: usize,
+/// Measures legend text in the pixels of the small export font.
+struct SvgLegendMetrics;
+
+impl ui::LegendMetrics for SvgLegendMetrics {
+    fn swatch(&self) -> f64 {
+        LEGEND_SWATCH
+    }
+
+    fn gap(&self) -> f64 {
+        LEGEND_GAP
+    }
+
+    fn width(&self, label: &str) -> f64 {
+        text_width(label, SMALL_FONT_SIZE)
+    }
+
+    fn shorten(&self, label: &str, width: f64) -> String {
+        fit_text(label, width, SMALL_FONT_SIZE).0
+    }
 }
 
-/// One legend label, with its series index and its place in the legend.
-struct LegendEntry {
-    index: usize,
-    label: String,
-    x: f64,
-    row: usize,
-}
-
-/// Lays legend entries out in rows of `width` pixels, and cuts short any label
-/// wider than a row. Past `max_rows`, the last row ends with "+N more".
+/// Lays legend entries out in rows of `width` pixels with the shared legend
+/// layout of the terminal. Past `max_rows`, the last row ends with "+N more".
 fn layout_legend(items: Vec<(usize, String)>, width: f64, max_rows: usize) -> LegendLayout {
-    let entry_width = |label: &str| LEGEND_SWATCH + text_width(label, SMALL_FONT_SIZE);
-    let mut entries: Vec<LegendEntry> = Vec::new();
-    let (mut x, mut row) = (0.0, 0);
-    for (index, label) in items {
-        let label = fit_text(&label, width - LEGEND_SWATCH, SMALL_FONT_SIZE).0;
-        let label_width = entry_width(&label);
-        if x > 0.0 && x + label_width > width {
-            x = 0.0;
-            row += 1;
-        }
-        entries.push(LegendEntry {
-            index,
-            label,
-            x,
-            row,
-        });
-        x += label_width + LEGEND_GAP;
-    }
-    let rows = entries.last().map_or(0, |entry| entry.row + 1);
-    debug_assert!(rows <= entries.len(), "each row has an entry");
-    if rows <= max_rows {
-        return LegendLayout {
-            entries,
-            more: None,
-            rows,
-        };
-    }
-
-    let total = entries.len();
-    let last_row = max_rows.max(1) - 1;
-    entries.retain(|entry| entry.row <= last_row);
-    let mut more = (0.0, String::new());
-    // Each pass drops one entry. "+N more" always fits after the last entry
-    // goes, so one pass more than the entries is enough.
-    for _ in 0..=entries.len() {
-        let label = format!("+{} more", total - entries.len());
-        let x = match entries.last() {
-            Some(entry) if entry.row == last_row => {
-                entry.x + entry_width(&entry.label) + LEGEND_GAP
-            }
-            _ => 0.0,
-        };
-        let fits = x == 0.0 || x + text_width(&label, SMALL_FONT_SIZE) <= width;
-        more = (x, label);
-        if fits {
-            break;
-        }
-        entries.pop();
-    }
-    debug_assert!(entries.len() < total, "some entries are cut");
-    LegendLayout {
-        entries,
-        more: Some(more),
-        rows: last_row + 1,
-    }
+    ui::layout_legend(items, width, max_rows, &SvgLegendMetrics)
 }
 
 /// Draws the legend entries and the "+N more" text of a graph.
@@ -2054,7 +2005,7 @@ fn render_legend(
         );
     }
     if let Some((x, more)) = &legend.more {
-        let muted = color_hex(app.grid_color(), "#6d6d6d");
+        let muted = color_hex(app.theme.text_muted, "#6d6d6d");
         write_text(
             out,
             left + x,
@@ -4089,5 +4040,34 @@ mod tests {
         assert_eq!(json["completed_reason"], "capped");
         assert_eq!(json["frames"].as_array().unwrap().len(), 1);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_fullscreen_exports_show_the_whole_legend() {
+        let mut app = test_app_with_panel_type(PanelType::Graph);
+        let points = app.panels[0].series[0].points.clone();
+        app.panels[0].series = (1..=10)
+            .map(|index| SeriesView {
+                name: format!("nomad-client-{index}"),
+                value: Some(index as f64),
+                points: points.clone(),
+                visible: true,
+            })
+            .collect();
+        let shown = |svg: &str| {
+            (1..=10)
+                .filter(|index| svg.contains(&format!(">nomad-client-{index} (")))
+                .count()
+        };
+
+        let svg = render_svg(&app, Rect::new(0, 0, 100, 40));
+        let left_out = 10 - shown(&svg);
+        assert!(left_out > 0, "{svg}");
+        assert!(svg.contains(&format!(">+{left_out} more<")), "{svg}");
+
+        app.mode = AppMode::Fullscreen;
+        let svg = render_svg(&app, Rect::new(0, 0, 100, 40));
+        assert_eq!(shown(&svg), 10, "{svg}");
+        assert!(!svg.contains(" more<"), "{svg}");
     }
 }
